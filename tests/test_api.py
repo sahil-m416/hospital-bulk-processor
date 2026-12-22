@@ -1,11 +1,14 @@
 """End-to-end tests through the HTTP API, with the upstream replaced by FakeUpstream."""
 
+import json
+import logging
 from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from app.config import JsonFormatter
 from app.models import HospitalRow
 from tests.conftest import FakeUpstream, hospital_rows, make_csv, upload
 
@@ -402,3 +405,18 @@ async def test_health(api: httpx.AsyncClient, upstream: FakeUpstream) -> None:
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert upstream.health.call_count == 0  # liveness does not depend on the upstream
+
+
+async def test_logs_are_json_lines_carrying_the_batch_id(
+    api: httpx.AsyncClient, upstream: FakeUpstream, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    body = (await upload(api, make_csv(hospital_rows(1)))).json()
+
+    entries = [json.loads(JsonFormatter().format(record)) for record in caplog.records]
+    finished = next(e for e in entries if e["message"] == "batch run finished")
+    assert finished["batch_id"] == body["batch_id"]
+    assert (finished["state"], finished["processed"], finished["failed"]) == ("activated", 1, 0)
+    created = next(e for e in entries if e["message"] == "hospital created")
+    assert (created["batch_id"], created["row"], created["level"]) == (body["batch_id"], 1, "INFO")

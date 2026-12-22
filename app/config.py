@@ -47,7 +47,12 @@ class Settings:
 
 
 # Attributes every LogRecord has; anything else was passed via `extra=` and is logged as a field.
-_STANDARD_LOG_ATTRS = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message", "asctime"}
+# (color_message is uvicorn's ANSI-coloured copy of the message.)
+_STANDARD_LOG_ATTRS = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+    "message",
+    "asctime",
+    "color_message",
+}
 
 
 class JsonFormatter(logging.Formatter):
@@ -72,3 +77,8 @@ def configure_logging(level: str) -> None:
     logging.basicConfig(level=level, handlers=[handler], force=True)
     # httpx logs every request at INFO without a batch_id; our own client logs cover it.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Route uvicorn's own lines through the same JSON handler, so the output is one format.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uvicorn_logger = logging.getLogger(name)
+        uvicorn_logger.handlers.clear()
+        uvicorn_logger.propagate = True

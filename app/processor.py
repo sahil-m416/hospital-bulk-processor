@@ -59,6 +59,7 @@ class BulkProcessor:
         return deleted
 
     async def _create_rows(self, batch_id: UUID, rows: list[HospitalRow], *, check_first: bool) -> None:
+        started = time.perf_counter()
         try:
             await self._client.wake()
         except UpstreamError as exc:
@@ -67,6 +68,9 @@ class BulkProcessor:
             for row in rows:
                 self._store.mark_failed(batch_id, row.row, f"upstream unavailable: {exc}")
             return
+        logger.info(
+            "upstream is up", extra={"batch_id": str(batch_id), "seconds": round(time.perf_counter() - started, 3)}
+        )
         # The client's semaphore caps how many of these run at once.
         await asyncio.gather(*(self._create_row(batch_id, row, check_first) for row in rows))
 
