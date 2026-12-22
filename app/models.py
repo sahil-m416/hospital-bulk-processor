@@ -20,6 +20,8 @@ def hospital_key(name: str, address: str) -> tuple[str, str]:
 class HospitalRow(BaseModel):
     """One validated CSV data row. `row` is 1-based and does not count the header."""
 
+    model_config = ConfigDict(frozen=True)
+
     row: int
     name: str
     address: str
