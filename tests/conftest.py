@@ -3,14 +3,16 @@
 import asyncio
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
 import pytest
 import respx
+from fastapi import FastAPI
 
 from app.config import Settings
+from app.main import create_app
 
 UPSTREAM = "https://upstream.test"
 _BATCH = rf"^{re.escape(UPSTREAM)}/hospitals/batch/[0-9a-f-]{{36}}"
@@ -116,3 +118,32 @@ def settings() -> Settings:
 def upstream() -> Iterator[FakeUpstream]:
     with respx.mock(assert_all_called=False) as router:
         yield FakeUpstream(router)
+
+
+@pytest.fixture
+async def app(settings: Settings, upstream: FakeUpstream) -> AsyncIterator[FastAPI]:
+    """The app with its lifespan running, so app.state holds the store and processor."""
+    application = create_app(settings)
+    async with application.router.lifespan_context(application):
+        yield application
+
+
+@pytest.fixture
+async def api(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """HTTP client wired straight to the app, no network involved."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api.test") as client:
+        yield client
+
+
+def make_csv(rows: list[tuple[str, str, str]]) -> bytes:
+    return ("name,address,phone\n" + "".join(f"{name},{address},{phone}\n" for name, address, phone in rows)).encode()
+
+
+def hospital_rows(count: int) -> list[tuple[str, str, str]]:
+    return [(f"Hospital {i}", f"{i} Main St", f"555-01{i:02d}") for i in range(1, count + 1)]
+
+
+async def upload(
+    api: httpx.AsyncClient, content: bytes, path: str = "/hospitals/bulk", **params: str
+) -> httpx.Response:
+    return await api.post(path, files={"file": ("hospitals.csv", content, "text/csv")}, params=params)
