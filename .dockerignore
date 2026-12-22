@@ -1,0 +1,11 @@
+.git
+.venv
+.pytest_cache
+.coverage
+__pycache__
+*.pyc
+tests
+samples
+README.md
+docker-compose.yml
+render.yaml

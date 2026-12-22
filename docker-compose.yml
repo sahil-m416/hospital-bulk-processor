@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      UPSTREAM_BASE_URL: https://hospital-directory.onrender.com
+      CONCURRENCY: "5"
+      CONNECT_TIMEOUT_SECONDS: "5"
+      READ_TIMEOUT_SECONDS: "30"
+      LOG_LEVEL: INFO
+    restart: unless-stopped
