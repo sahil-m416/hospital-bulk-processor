@@ -127,9 +127,7 @@ async def test_retry_after_429_or_5xx_succeeds(api: httpx.AsyncClient, upstream:
     assert len(upstream.hospitals) == 2
 
 
-async def test_upstream_down_fails_every_row_without_any_create(
-    api: httpx.AsyncClient, upstream: FakeUpstream
-) -> None:
+async def test_upstream_down_fails_every_row_without_any_create(api: httpx.AsyncClient, upstream: FakeUpstream) -> None:
     upstream.health.respond(503)
 
     body = (await upload(api, make_csv(hospital_rows(3)))).json()
@@ -245,9 +243,7 @@ async def test_validate_reports_every_problem(api: httpx.AsyncClient, upstream: 
 # --- POST /hospitals/bulk/{batch_id}/resume ---------------------------------------------
 
 
-async def test_resume_retries_only_the_failed_row_and_activates(
-    api: httpx.AsyncClient, upstream: FakeUpstream
-) -> None:
+async def test_resume_retries_only_the_failed_row_and_activates(api: httpx.AsyncClient, upstream: FakeUpstream) -> None:
     upstream.script["Hospital 2"] = [500, 500, 500]
     first = (await upload(api, make_csv(hospital_rows(3)))).json()
     assert (first["processed_hospitals"], first["failed_hospitals"], first["batch_activated"]) == (2, 1, False)

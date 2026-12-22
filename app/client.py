@@ -45,9 +45,7 @@ class UpstreamClient:
         """Hit the upstream health check. Wakes a sleeping free-tier instance with a harmless GET."""
         await self._send_idempotent("GET", "/")
 
-    async def create_hospital(
-        self, row: HospitalRow, batch_id: UUID, *, check_first: bool = False
-    ) -> UpstreamHospital:
+    async def create_hospital(self, row: HospitalRow, batch_id: UUID, *, check_first: bool = False) -> UpstreamHospital:
         """Create one hospital, never twice.
 
         The upstream POST has no idempotency key. Whenever an earlier attempt may

@@ -1,7 +1,7 @@
 """Pydantic models: CSV rows, API responses, and the upstream Hospital shape."""
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -47,13 +47,13 @@ class ValidateResponse(BaseModel):
     errors: list[RowError]
 
 
-class RowStatus(str, Enum):
+class RowStatus(StrEnum):
     CREATED_AND_ACTIVATED = "created_and_activated"
     CREATED = "created"
     FAILED = "failed"
 
 
-class BatchState(str, Enum):
+class BatchState(StrEnum):
     PENDING = "pending"  # accepted, nothing sent upstream yet
     PROCESSING = "processing"  # rows are being created (first run or resume)
     COMPLETED = "completed"  # every row created, activation did not go through

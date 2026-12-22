@@ -106,9 +106,7 @@ def to_bulk_response(batch: Batch) -> BulkResponse:
         processing_time_seconds=round(batch.processing_seconds, 3),
         batch_activated=batch.activated,
         hospitals=[
-            HospitalResult(
-                row=r.row.row, hospital_id=r.hospital_id, name=r.row.name, status=r.status, error=r.error
-            )
+            HospitalResult(row=r.row.row, hospital_id=r.hospital_id, name=r.row.name, status=r.status, error=r.error)
             for r in batch.rows
             if r.status is not None
         ],

@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import httpx
@@ -29,16 +29,20 @@ from app.store import BatchStore
 router = APIRouter()
 
 
+# app.state is untyped, so each accessor names the type it hands out.
 def get_settings(request: Request) -> Settings:
-    return request.app.state.settings
+    settings: Settings = request.app.state.settings
+    return settings
 
 
 def get_store(request: Request) -> BatchStore:
-    return request.app.state.store
+    store: BatchStore = request.app.state.store
+    return store
 
 
 def get_processor(request: Request) -> BulkProcessor:
-    return request.app.state.processor
+    processor: BulkProcessor = request.app.state.processor
+    return processor
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -46,7 +50,9 @@ StoreDep = Annotated[BatchStore, Depends(get_store)]
 ProcessorDep = Annotated[BulkProcessor, Depends(get_processor)]
 CsvUpload = Annotated[UploadFile, File(description="CSV with columns name,address,phone (phone optional)")]
 
-CSV_ERRORS = {422: {"model": ValidationErrorResponse, "description": "The CSV was rejected"}}
+CSV_ERRORS: dict[int | str, dict[str, Any]] = {
+    422: {"model": ValidationErrorResponse, "description": "The CSV was rejected"}
+}
 
 
 async def read_rows(file: UploadFile, settings: Settings) -> list[HospitalRow]:
@@ -173,8 +179,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.include_router(router)
-    app.add_exception_handler(CsvValidationError, csv_error_handler)
-    app.add_exception_handler(RequestValidationError, request_error_handler)
+    app.exception_handler(CsvValidationError)(csv_error_handler)
+    app.exception_handler(RequestValidationError)(request_error_handler)
     return app
 
 

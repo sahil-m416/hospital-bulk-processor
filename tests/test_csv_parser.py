@@ -31,7 +31,7 @@ def test_header_is_case_insensitive_and_order_free() -> None:
 
 
 def test_accepts_excel_bom_quoted_commas_and_trailing_blank_lines() -> None:
-    content = "\ufeffname,address,phone\r\nCity Hospital,\"12 Main St, Springfield\",\r\n\r\n\r\n".encode()
+    content = '\ufeffname,address,phone\r\nCity Hospital,"12 Main St, Springfield",\r\n\r\n\r\n'.encode()
 
     rows = parse_csv(content)
 

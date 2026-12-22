@@ -61,12 +61,12 @@ def parse_csv(content: bytes, *, max_rows: int = 20, max_bytes: int = 100 * 1024
             errors.append(
                 RowError(
                     row=number,
-                    message=f"expected {len(header)} columns but found {len(cells)}; "
-                    "quote values that contain commas",
+                    message=f"expected {len(header)} columns but found {len(cells)}; quote values that contain commas",
                 )
             )
             continue
-        values = dict(zip(header, cells))  # a short row simply has no value for the trailing columns
+        # strict=False: a short row simply has no value for its trailing columns.
+        values = dict(zip(header, cells, strict=False))
         missing = [column for column in REQUIRED_COLUMNS if not values.get(column)]
         if missing:
             errors.extend(RowError(row=number, field=column, message=f"{column} is required") for column in missing)
