@@ -7,3 +7,5 @@ htmlcov/
 .env
 .DS_Store
 .claude/
+.vercel/
+.env*.local
