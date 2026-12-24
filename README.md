@@ -406,7 +406,7 @@ In production I would:
 
 1. Push this repository to GitHub.
 2. In Render: **New > Blueprint**, pick the repository, **Apply**.
-   Or open `https://render.com/deploy?repo=<your-repo-url>` for the one-click flow.
+   Or open https://render.com/deploy?repo=https://github.com/sahil-m416/hospital-bulk-processor for the one-click flow.
 3. Render builds the Dockerfile and injects `PORT`; the container listens on it.
 
 Keep it at one instance (see the in-memory trade-off above). On the free plan the service sleeps
