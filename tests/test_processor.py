@@ -24,19 +24,18 @@ async def http() -> AsyncIterator[httpx.AsyncClient]:
 
 
 async def test_batch_is_processing_while_rows_are_in_flight_and_cannot_be_started_twice(
-    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream
+    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream, store: BatchStore
 ) -> None:
-    store = BatchStore()
     processor = BulkProcessor(UpstreamClient(http, settings), store)
     batch_id = uuid4()
-    store.add(batch_id, ROWS)
-    assert store.get(batch_id).state is BatchState.PENDING
+    await store.add(batch_id, ROWS)
+    assert (await store.get(batch_id)).state is BatchState.PENDING
     upstream.create_delay = 0.05
 
     run = asyncio.create_task(processor.run(batch_id))
     await asyncio.sleep(0.01)
 
-    assert store.get(batch_id).state is BatchState.PROCESSING
+    assert (await store.get(batch_id)).state is BatchState.PROCESSING
     assert await processor.run(batch_id) is None
     assert await processor.run(batch_id, resume=True) is None
 
@@ -46,12 +45,11 @@ async def test_batch_is_processing_while_rows_are_in_flight_and_cannot_be_starte
 
 
 async def test_cancelled_run_is_settled_and_can_be_resumed(
-    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream
+    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream, store: BatchStore
 ) -> None:
-    store = BatchStore()
     processor = BulkProcessor(UpstreamClient(http, settings), store)
     batch_id = uuid4()
-    store.add(batch_id, ROWS)
+    await store.add(batch_id, ROWS)
     upstream.create_delay = 0.05
 
     run = asyncio.create_task(processor.run(batch_id))
@@ -60,7 +58,7 @@ async def test_cancelled_run_is_settled_and_can_be_resumed(
     with pytest.raises(asyncio.CancelledError):
         await run
 
-    interrupted = store.get(batch_id)
+    interrupted = await store.get(batch_id)
     assert interrupted.state is BatchState.PARTIALLY_FAILED  # not stuck in "processing"
     assert all(r.status is RowStatus.FAILED for r in interrupted.rows)
 
@@ -71,7 +69,11 @@ async def test_cancelled_run_is_settled_and_can_be_resumed(
 
 
 async def test_unexpected_error_on_one_row_does_not_sink_the_others(
-    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient,
+    settings: Settings,
+    upstream: FakeUpstream,
+    store: BatchStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = UpstreamClient(http, settings)
     real_create = client.create_hospital
@@ -82,9 +84,8 @@ async def test_unexpected_error_on_one_row_does_not_sink_the_others(
         return await real_create(row, *args, **kwargs)
 
     monkeypatch.setattr(client, "create_hospital", buggy_create)
-    store = BatchStore()
     batch_id = uuid4()
-    store.add(batch_id, ROWS)
+    await store.add(batch_id, ROWS)
 
     batch = await BulkProcessor(client, store).run(batch_id)
 

@@ -13,6 +13,7 @@ from fastapi import FastAPI
 
 from app.config import Settings
 from app.main import create_app
+from app.store import BatchStore, InMemoryBatchStore
 
 UPSTREAM = "https://upstream.test"
 _BATCH = rf"^{re.escape(UPSTREAM)}/hospitals/batch/[0-9a-f-]{{36}}"
@@ -112,6 +113,11 @@ class FakeUpstream:
 def settings() -> Settings:
     # Zero backoff keeps retry tests instant.
     return Settings(upstream_base_url=UPSTREAM, backoff_base_seconds=0.0, backoff_max_seconds=0.0)
+
+
+@pytest.fixture
+def store() -> BatchStore:
+    return InMemoryBatchStore()
 
 
 @pytest.fixture

@@ -24,7 +24,7 @@ class BulkProcessor:
         not created yet, looking each one up first in case an earlier attempt
         landed. Returns None when the batch cannot be started (see BatchStore.start).
         """
-        rows = self._store.start(batch_id, resume=resume)
+        rows = await self._store.start(batch_id, resume=resume)
         if rows is None:
             return None
         log = {"batch_id": str(batch_id)}
@@ -34,11 +34,12 @@ class BulkProcessor:
         try:
             if rows:
                 await self._create_rows(batch_id, rows, check_first=resume)
-            if self._store.all_created(batch_id):
+            if await self._store.all_created(batch_id):
                 activated = await self._activate(batch_id)
         finally:
             # Always settle the batch, even if the run is cancelled, so it never stays "processing".
-            batch = self._store.finish(batch_id, activated=activated, elapsed_seconds=time.perf_counter() - started)
+            elapsed = time.perf_counter() - started
+            batch = await self._store.finish(batch_id, activated=activated, elapsed_seconds=elapsed)
             logger.info(
                 "batch run finished",
                 extra={
@@ -54,7 +55,7 @@ class BulkProcessor:
     async def rollback(self, batch_id: UUID) -> bool:
         """Delete the batch upstream and forget it locally. False when upstream had nothing to delete."""
         deleted = await self._client.delete_batch(batch_id)
-        self._store.remove(batch_id)
+        await self._store.remove(batch_id)
         logger.info("batch rolled back", extra={"batch_id": str(batch_id), "deleted_upstream": deleted})
         return deleted
 
@@ -66,7 +67,7 @@ class BulkProcessor:
             # Upstream is down: fail fast without sending a single create.
             logger.error("upstream unavailable", extra={"batch_id": str(batch_id), "reason": str(exc)})
             for row in rows:
-                self._store.mark_failed(batch_id, row.row, f"upstream unavailable: {exc}")
+                await self._store.mark_failed(batch_id, row.row, f"upstream unavailable: {exc}")
             return
         logger.info(
             "upstream is up", extra={"batch_id": str(batch_id), "seconds": round(time.perf_counter() - started, 3)}
@@ -79,12 +80,12 @@ class BulkProcessor:
             hospital = await self._client.create_hospital(row, batch_id, check_first=check_first)
         except UpstreamError as exc:
             logger.warning("row failed", extra={"batch_id": str(batch_id), "row": row.row, "reason": str(exc)})
-            self._store.mark_failed(batch_id, row.row, str(exc))
+            await self._store.mark_failed(batch_id, row.row, str(exc))
         except Exception:  # a bug on one row must not sink the other rows
             logger.exception("row failed unexpectedly", extra={"batch_id": str(batch_id), "row": row.row})
-            self._store.mark_failed(batch_id, row.row, "unexpected internal error")
+            await self._store.mark_failed(batch_id, row.row, "unexpected internal error")
         else:
-            self._store.mark_created(batch_id, row.row, hospital.id)
+            await self._store.mark_created(batch_id, row.row, hospital.id)
 
     async def _activate(self, batch_id: UUID) -> bool:
         try:

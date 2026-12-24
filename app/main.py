@@ -24,7 +24,7 @@ from app.models import (
     ValidationErrorResponse,
 )
 from app.processor import BulkProcessor, to_bulk_response, to_status_response
-from app.store import BatchStore
+from app.store import BatchStore, InMemoryBatchStore
 
 router = APIRouter()
 
@@ -85,7 +85,7 @@ async def bulk_create(
     """Validate the CSV, create every hospital upstream, and activate the batch if all rows succeed."""
     rows = await read_rows(file, settings)
     batch_id = uuid4()
-    pending = store.add(batch_id, rows)
+    pending = await store.add(batch_id, rows)
     if background:
         background_tasks.add_task(processor.run, batch_id)
         return JSONResponse(status_code=202, content=to_status_response(pending).model_dump(mode="json"))
@@ -107,7 +107,7 @@ async def validate_csv(file: CsvUpload, settings: SettingsDep) -> ValidateRespon
 
 @router.get("/hospitals/bulk/{batch_id}/status", response_model=BatchStatusResponse)
 async def batch_status(batch_id: UUID, store: StoreDep) -> BatchStatusResponse:
-    batch = store.get(batch_id)
+    batch = await store.get(batch_id)
     if batch is None:
         raise HTTPException(status_code=404, detail="batch not found")
     return to_status_response(batch)
@@ -116,7 +116,7 @@ async def batch_status(batch_id: UUID, store: StoreDep) -> BatchStatusResponse:
 @router.post("/hospitals/bulk/{batch_id}/resume", response_model=BulkResponse)
 async def resume_batch(batch_id: UUID, store: StoreDep, processor: ProcessorDep) -> BulkResponse:
     """Retry only the failed rows, then activate if every row is now created."""
-    batch = store.get(batch_id)
+    batch = await store.get(batch_id)
     if batch is None:
         raise HTTPException(status_code=404, detail="batch not found (batch state is in memory and is lost on restart)")
     if batch.state is BatchState.ACTIVATED:
@@ -130,7 +130,7 @@ async def resume_batch(batch_id: UUID, store: StoreDep, processor: ProcessorDep)
 @router.delete("/hospitals/bulk/{batch_id}", response_model=RollbackResponse)
 async def rollback_batch(batch_id: UUID, store: StoreDep, processor: ProcessorDep) -> RollbackResponse:
     """Rollback: delete every hospital of the batch upstream. Works even if we no longer hold the batch."""
-    batch = store.get(batch_id)
+    batch = await store.get(batch_id)
     if batch is not None and batch.state in (BatchState.PENDING, BatchState.PROCESSING):
         raise HTTPException(status_code=409, detail="batch is still being processed")
     try:
@@ -166,7 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # One pooled HTTP client for the life of the process; read timeout is also the default for write/pool.
         timeout = httpx.Timeout(settings.read_timeout_seconds, connect=settings.connect_timeout_seconds)
         async with httpx.AsyncClient(base_url=settings.upstream_base_url, timeout=timeout) as http:
-            store = BatchStore(max_batches=settings.max_stored_batches)
+            store = InMemoryBatchStore(max_batches=settings.max_stored_batches)
             app.state.settings = settings
             app.state.store = store
             app.state.processor = BulkProcessor(UpstreamClient(http, settings), store)

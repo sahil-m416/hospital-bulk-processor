@@ -388,7 +388,7 @@ async def test_rollback_and_resume_are_refused_while_a_batch_is_in_flight(
     api: httpx.AsyncClient, app: FastAPI, upstream: FakeUpstream
 ) -> None:
     batch_id = uuid4()
-    app.state.store.add(batch_id, [HospitalRow(row=1, name="City Hospital", address="12 Main St")])  # pending
+    await app.state.store.add(batch_id, [HospitalRow(row=1, name="City Hospital", address="12 Main St")])  # pending
 
     assert (await api.delete(f"/hospitals/bulk/{batch_id}")).status_code == 409
     assert (await api.post(f"/hospitals/bulk/{batch_id}/resume")).status_code == 409
