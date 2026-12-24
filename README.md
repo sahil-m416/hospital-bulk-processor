@@ -4,8 +4,8 @@ A FastAPI service that takes a CSV of hospitals, creates them concurrently throu
 [Hospital Directory API](https://hospital-directory.onrender.com/docs), and activates the batch
 only if every row succeeded. Failed batches can be resumed or rolled back.
 
-- Python 3.11, FastAPI, httpx, in-memory state
-- 70 tests, 98% coverage, `ruff` and `mypy --strict` clean
+- Python 3.11+, FastAPI, httpx. Batch state is in memory locally and in Redis on Vercel
+- 101 tests, 98% coverage, `ruff` and `mypy --strict` clean
 - Verified against the real upstream (see [Live run](#live-run-against-the-real-upstream))
 
 ## Quick start
@@ -32,7 +32,7 @@ The image is `python:3.11-slim`, runs as a non-root user (uid 10001) and has a c
 ### Tests
 
 ```bash
-pytest --cov=app          # 70 tests, upstream mocked with respx
+pytest --cov=app          # 101 tests; the upstream and Redis are fakes, no network
 ruff check . && ruff format --check .
 mypy --strict app
 ```
@@ -46,7 +46,7 @@ mypy --strict app
 | `GET` | `/hospitals/bulk/{batch_id}/status` | Progress: totals and state |
 | `POST` | `/hospitals/bulk/{batch_id}/resume` | Retry only the failed rows, then activate if all succeed |
 | `DELETE` | `/hospitals/bulk/{batch_id}` | Rollback: delete the batch upstream |
-| `GET` | `/health` | Liveness |
+| `GET` | `/health` | Liveness, and which store is in use (`memory` or `redis`) |
 
 ### CSV format
 
@@ -69,6 +69,8 @@ Rules, all checked before any upstream call:
 
 Samples: [`samples/hospitals.csv`](samples/hospitals.csv) (3 rows),
 [`samples/hospitals_20.csv`](samples/hospitals_20.csv) (the 20-row maximum),
+[`samples/hospitals_india_20.csv`](samples/hospitals_india_20.csv) (20 rows with commas inside
+quoted values and some rows without a phone),
 [`samples/invalid.csv`](samples/invalid.csv) (four different errors).
 
 ### Create a batch
@@ -125,6 +127,10 @@ curl -F "file=@samples/hospitals.csv" "http://localhost:8000/hospitals/bulk?back
 ```json
 {"batch_id":"ea1bb96e-b83c-4dc2-8ec8-ec96578d261f","state":"pending","total_hospitals":3,"processed_hospitals":0,"failed_hospitals":0,"batch_activated":false}
 ```
+
+Background mode is for local and Docker runs. It needs a process that keeps working after it has
+answered, and a serverless function does not, so the Vercel deployment answers `400` to
+`?background=true`.
 
 An invalid CSV returns `422` with every problem found, and nothing is sent upstream:
 
@@ -250,6 +256,11 @@ The service logs one JSON object per line, with `batch_id` on every batch event:
 | `MAX_FILE_BYTES` | `102400` | Max upload size |
 | `MAX_STORED_BATCHES` | `1000` | Batches kept in memory before the oldest finished ones are dropped |
 | `LOG_LEVEL` | `INFO` | Log level |
+| `UPSTASH_REDIS_REST_URL` or `KV_REST_API_URL` | unset | Upstash Redis REST URL. With the token set too, state lives in Redis |
+| `UPSTASH_REDIS_REST_TOKEN` or `KV_REST_API_TOKEN` | unset | Upstash Redis REST token |
+| `BATCH_TTL_SECONDS` | `604800` | How long Redis keeps a batch (7 days) |
+| `ALLOW_BACKGROUND` | `true`, `false` on Vercel | Whether `?background=true` is accepted |
+| `RUN_DEADLINE_SECONDS` | unset, `270` on Vercel | Stop a run after this long and return what is done |
 
 ## Project layout
 
@@ -259,11 +270,13 @@ app/
   csv_parser.py  CSV validation, pure functions
   client.py      upstream client: retry, backoff, duplicate-safe create
   processor.py   orchestration: wake, create concurrently, activate
-  store.py       in-memory batch state behind a lock
+  store.py       the store interface, the batch rules, and the in-memory store
+  redis_store.py the same store on Redis (Upstash REST API)
   models.py      Pydantic models
   config.py      settings from env, JSON logging
-tests/           parser, client, store, processor and API tests
+tests/           parser, client, store, processor, config and API tests
 samples/         example CSV files
+vercel.json      Vercel function settings
 ```
 
 Upstream field names (`name`, `address`, `phone`, `creation_batch_id`, `id`, `active`, `created_at`)
@@ -347,10 +360,14 @@ caller and not a side effect of an error.
 The rollback endpoint goes straight to the upstream delete for that batch id, so it still works
 after this service has restarted and lost its own state.
 
-### In-memory state, and what I would use in production
+### Where batch state lives
 
-State is a dict behind a `threading.Lock`. Callers get copies, and nothing awaits while holding the
-lock. It is simple and fast, and enough for a single small service, with real costs:
+The routes and the processor talk to one small interface, `BatchStore`. Two stores implement it,
+and the rules for starting and finishing a run live on the batch itself, so both stores share them.
+
+**In memory** is the default, for local and Docker runs. It is a dict. Its methods never await, so
+each one runs to completion on the event loop and needs no lock. Callers get copies. It is simple
+and fast, with real costs:
 
 - State is lost on restart. A batch that was mid-flight cannot be resumed afterwards (it can still
   be rolled back, since that only needs the batch id).
@@ -359,14 +376,47 @@ lock. It is simple and fast, and enough for a single small service, with real co
   this reason.
 - Memory is bounded by keeping the newest 1000 batches and dropping the oldest finished ones.
 
-In production I would:
+**Redis** is used when a Redis URL and token are configured. Each batch is one hash: a `meta`
+field, a `row:<n>` field per CSV row and a `result:<n>` field per outcome.
 
-- Keep batches and rows in **Postgres**: one row per hospital with its status, upstream id, attempt
-  count and last error, and the original file in object storage.
+- A row's outcome is a single `HSET` on its own field. Rows that finish at the same moment cannot
+  overwrite each other, and there is no read-modify-write to get wrong.
+- A run is claimed with `SET NX` on a lock key, so of two resume calls that reach two different
+  instances only one gets to work.
+- The lock expires by itself after 15 minutes, longer than any run can last. If a process dies
+  mid-run, the batch is not stuck: once the lock is gone, resume takes the batch over. Resume
+  always looks upstream before it posts, so taking over cannot create duplicates.
+- Batches expire after 7 days instead of being dropped by count.
+
+#### Why Redis on Vercel
+
+Vercel runs the app as serverless functions, which changes three things:
+
+1. **No memory is shared between requests.** The status call can reach a different instance than
+   the one that ran the batch, and idle instances are thrown away. So state has to live outside
+   the process. I used Upstash Redis because it speaks HTTP, one POST per command. There is no
+   connection pool to keep alive across short-lived instances, and the client is about 20 lines
+   on the httpx library the service already uses, so there is no new dependency. The state is
+   small, read by key and short-lived, which is what a hash with a TTL is for.
+2. **Nothing runs after the response is sent.** So `?background=true` is refused with `400` there
+   instead of accepting a batch that would be cut off halfway.
+3. **A function has a time limit** (300s on the Hobby plan). Runs get a deadline of 270s. A run
+   that reaches it stops, marks the unfinished rows as failed and still answers with the
+   `batch_id`, so the caller can resume. Without the deadline the caller would get a platform
+   timeout, no `batch_id`, and rows left behind upstream.
+
+The Redis store's steps are single commands, or a few commands under the run lock, and not one
+transaction. A reader can catch a batch a few milliseconds mid-update. Nothing depends on that.
+
+#### What I would use in production
+
+- Keep batches and rows in **Postgres** once they need history or queries: one row per hospital
+  with its status, upstream id, attempt count and last error, and the original file in object
+  storage.
 - Put the work on a **job queue** (Celery, RQ or arq on Redis, or SQS). The POST would return `202`
   with the batch id, and workers would process rows with the same retry and lookup rules. A crashed
   worker's rows get picked up again instead of being lost.
-- Use **Redis** for the shared concurrency limit across workers and for cheap progress counters.
+- Keep the **concurrency limit in Redis** so it is shared by every worker.
 - Ask the upstream team for an **idempotency key** on create. It removes the lookup and the race
   described below.
 
@@ -377,8 +427,11 @@ In production I would:
   reachable and a slow batch does not depend on one long HTTP request.
 - **`200` for a partial failure.** The request was valid and was processed; the body says what
   happened. `422` is only for a rejected file.
-- **`/health` does not call the upstream.** Otherwise a sleeping upstream would make the platform
-  restart a healthy service.
+- **`/health` calls neither the upstream nor Redis.** Otherwise a sleeping upstream would make the
+  platform restart a healthy service. It does report which store is configured, which is how to
+  tell that a deployment is really using Redis.
+- **A Redis failure is a `503`**, and it happens before anything is sent upstream, because the
+  batch is stored first.
 - **One error shape for every `422`**, including FastAPI's own (missing file, bad batch id).
 - **`processing_time_seconds`** is the duration of the most recent run (first run or resume).
 
@@ -389,13 +442,16 @@ In production I would:
   against a roughly 5s create makes this unlikely, not impossible. The real fix is an idempotency
   key on the upstream.
 - **No authentication or rate limiting** on this service.
-- **No overall deadline for a batch.** In the worst case (every call timing out) a 20-row batch can
-  take several minutes. Background mode is the workaround.
+- **The run deadline is off by default.** Locally, in the worst case (every call timing out) a
+  20-row batch can take several minutes. Set `RUN_DEADLINE_SECONDS`, or use background mode. On
+  Vercel the deadline is 270s.
+- **On Vercel the limit of five concurrent creates is per instance.** Two uploads served by two
+  instances can send ten creates at once. A shared limit needs a counter in Redis.
 - **A batch-level problem has no field in the response.** If activation fails, the body shows
   `created` rows with `batch_activated: false`, and the reason is in the logs. The response shape
   is a fixed contract with no room for it.
 - **Background runs are in-process.** They use FastAPI background tasks, so a restart mid-run loses
-  them.
+  them, and they are not available on Vercel.
 - **All-failed is reported as `partially_failed`** with `failed_hospitals` equal to the total. The
   state list has no separate value for it.
 - **The file type is not checked** beyond being valid UTF-8 CSV with the right header.
@@ -411,3 +467,16 @@ In production I would:
 
 Keep it at one instance (see the in-memory trade-off above). On the free plan the service sleeps
 when idle, and waking it resets its in-memory state.
+
+## Deploy on Vercel
+
+[`vercel.json`](vercel.json) selects the FastAPI preset, sets `maxDuration` to 300 seconds and keeps
+tests and samples out of the function. Vercel finds the app in `app/main.py` by itself.
+
+1. Import the repository in Vercel, or run `vercel link` and `vercel deploy --prod`.
+2. Add **Upstash for Redis** from the Vercel Marketplace (free plan) and connect it to the project.
+   It sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`, which the service reads.
+3. Redeploy. `GET /health` answers `{"status":"ok","store":"redis"}` once Redis is in use.
+
+`maxDuration` is 300 seconds because that is the most the Hobby plan allows. A normal 20-row batch
+takes about 23 seconds, so the rest is room for a sleeping upstream and for retries.
