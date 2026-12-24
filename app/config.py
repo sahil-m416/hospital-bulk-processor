@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 
@@ -21,6 +21,14 @@ class Settings:
     max_file_bytes: int = 100 * 1024
     max_stored_batches: int = 1000
     log_level: str = "INFO"
+    # Redis (Upstash REST API). When both are set, batch state lives in Redis instead of memory.
+    redis_rest_url: str | None = None
+    redis_rest_token: str | None = field(default=None, repr=False)
+    batch_ttl_seconds: int = 7 * 24 * 3600
+    # A serverless function cannot keep working after it has answered, so background mode is off there.
+    background_enabled: bool = True
+    # Stop a run after this long and return what is done, so the answer beats the platform's time limit.
+    run_deadline_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.concurrency < 1:
@@ -28,9 +36,16 @@ class Settings:
         if self.max_attempts < 1:
             raise ValueError("MAX_ATTEMPTS must be at least 1")
 
+    @property
+    def uses_redis(self) -> bool:
+        return bool(self.redis_rest_url and self.redis_rest_token)
+
     @classmethod
     def from_env(cls) -> "Settings":
         env = os.environ
+        serverless = bool(env.get("VERCEL"))  # Vercel sets VERCEL=1 in its functions
+        background = env.get("ALLOW_BACKGROUND", "false" if serverless else "true")
+        deadline = env.get("RUN_DEADLINE_SECONDS", "270" if serverless else "")
         return cls(
             upstream_base_url=env.get("UPSTREAM_BASE_URL", cls.upstream_base_url).rstrip("/"),
             concurrency=int(env.get("CONCURRENCY", cls.concurrency)),
@@ -43,6 +58,12 @@ class Settings:
             max_file_bytes=int(env.get("MAX_FILE_BYTES", cls.max_file_bytes)),
             max_stored_batches=int(env.get("MAX_STORED_BATCHES", cls.max_stored_batches)),
             log_level=env.get("LOG_LEVEL", cls.log_level).upper(),
+            # The Vercel Marketplace integration for Upstash uses the KV_* names.
+            redis_rest_url=env.get("UPSTASH_REDIS_REST_URL") or env.get("KV_REST_API_URL"),
+            redis_rest_token=env.get("UPSTASH_REDIS_REST_TOKEN") or env.get("KV_REST_API_TOKEN"),
+            batch_ttl_seconds=int(env.get("BATCH_TTL_SECONDS", cls.batch_ttl_seconds)),
+            background_enabled=background.strip().lower() in ("1", "true", "yes"),
+            run_deadline_seconds=float(deadline) if deadline else None,
         )
 
 
