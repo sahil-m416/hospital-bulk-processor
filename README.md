@@ -1,12 +1,18 @@
 # Hospital Bulk Processing System
 
+**Live:** https://hospital-bulk-processor.vercel.app
+(interactive docs: https://hospital-bulk-processor.vercel.app/docs)
+
 A FastAPI service that takes a CSV of hospitals, creates them concurrently through the
 [Hospital Directory API](https://hospital-directory.onrender.com/docs), and activates the batch
 only if every row succeeded. Failed batches can be resumed or rolled back.
 
 - Python 3.11+, FastAPI, httpx. Batch state is in memory locally and in Redis on Vercel
 - 101 tests, 98% coverage, `ruff` and `mypy --strict` clean
-- Verified against the real upstream (see [Live run](#live-run-against-the-real-upstream))
+- Verified against the real upstream, locally and on the live deployment
+  (see [Live run](#live-run-against-the-real-upstream))
+
+Built with AI-assisted tooling (Claude Code); design decisions and review are mine.
 
 ## Quick start
 
@@ -209,7 +215,47 @@ curl -X DELETE http://localhost:8000/hospitals/bulk/9a1b7ae8-c697-4b6f-8f75-0292
 
 ## Live run against the real upstream
 
-Run on 22 December 2026 with [`samples/hospitals.csv`](samples/hospitals.csv) against
+### On the Vercel deployment, 24 December 2026
+
+[`samples/hospitals_india_20.csv`](samples/hospitals_india_20.csv) uploaded to the live service:
+20 made-up hospitals in Raipur, Bengaluru and Hyderabad, four of them without a phone and one with
+a comma in its name. This is the real, unedited response (`HTTP 200`, 21.9s for the whole request):
+
+```bash
+curl -F "file=@samples/hospitals_india_20.csv" https://hospital-bulk-processor.vercel.app/hospitals/bulk
+```
+
+```json
+{"batch_id":"a97906ab-65e3-4067-a652-ba7dc5927b10","total_hospitals":20,"processed_hospitals":20,"failed_hospitals":0,"processing_time_seconds":21.563,"batch_activated":true,"hospitals":[{"row":1,"hospital_id":4,"name":"Mahanadi Multispeciality Hospital","status":"created_and_activated"},{"row":2,"hospital_id":5,"name":"Shanti Devi Memorial Hospital","status":"created_and_activated"},{"row":3,"hospital_id":6,"name":"Arpan Children's Hospital","status":"created_and_activated"},{"row":4,"hospital_id":7,"name":"Kosal Institute of Orthopaedics","status":"created_and_activated"},{"row":5,"hospital_id":8,"name":"Nava Raipur Community Health Centre","status":"created_and_activated"},{"row":6,"hospital_id":9,"name":"Sanjeevani Heart, Lung and Kidney Institute","status":"created_and_activated"},{"row":7,"hospital_id":12,"name":"Chitrakoot Eye Care Centre","status":"created_and_activated"},{"row":8,"hospital_id":11,"name":"Ulsoor Lakeside Hospital","status":"created_and_activated"},{"row":9,"hospital_id":13,"name":"Namma Arogya Multispeciality Hospital","status":"created_and_activated"},{"row":10,"hospital_id":10,"name":"Hebbal North Star Hospital","status":"created_and_activated"},{"row":11,"hospital_id":14,"name":"Whitefield Women and Child Clinic","status":"created_and_activated"},{"row":12,"hospital_id":17,"name":"Basavanagudi Heritage Nursing Home","status":"created_and_activated"},{"row":13,"hospital_id":15,"name":"Electronic City Trauma Centre","status":"created_and_activated"},{"row":14,"hospital_id":16,"name":"Malleshwaram Diabetes Centre","status":"created_and_activated"},{"row":15,"hospital_id":18,"name":"Deccan Crest Hospital","status":"created_and_activated"},{"row":16,"hospital_id":19,"name":"Musi Riverside General Hospital","status":"created_and_activated"},{"row":17,"hospital_id":20,"name":"Gachibowli Neuro and Spine Centre","status":"created_and_activated"},{"row":18,"hospital_id":21,"name":"Charminar Unani and General Hospital","status":"created_and_activated"},{"row":19,"hospital_id":22,"name":"Secunderabad Railway Colony Clinic","status":"created_and_activated"},{"row":20,"hospital_id":23,"name":"Kukatpally Sunrise Maternity Home","status":"created_and_activated"}]}
+```
+
+The status call was a separate request, so the batch had to come from Redis (`HTTP 200` in 0.6s):
+
+```json
+{"batch_id":"a97906ab-65e3-4067-a652-ba7dc5927b10","state":"activated","total_hospitals":20,"processed_hospitals":20,"failed_hospitals":0,"batch_activated":true}
+```
+
+What the run showed:
+
+- **21.9s in total for 20 rows**, all created and activated, no retries. The service log has the
+  creates landing in four waves of five, about 5.2s apart, which is the upstream's own time per
+  create.
+- **The upstream was already awake**: the wake-up check took 0.16s. A sleeping upstream adds its
+  wake-up time on top. The function may run for 300s and the run deadline is 270s, so there is
+  room for it.
+- The upstream then listed 20 hospitals for the batch, all `active`, with `phone: null` for the
+  four rows without one and the comma name intact.
+- `POST /hospitals/bulk/validate` with [`samples/invalid.csv`](samples/invalid.csv) returned the
+  four row errors shown above, the same file on `/hospitals/bulk` returned `422`, and
+  `?background=true` returned `400`.
+- `GET /health` returned `{"status":"ok","store":"redis"}`.
+
+I rolled the batch back through `DELETE /hospitals/bulk/{batch_id}` afterwards. The service and
+the upstream both answered `404` for it, so no test data was left behind.
+
+### Locally, 22 December 2026
+
+Run with [`samples/hospitals.csv`](samples/hospitals.csv) against
 `https://hospital-directory.onrender.com`. This is the real, unedited response
 (`HTTP 200` in 6.8s):
 
@@ -479,4 +525,4 @@ tests and samples out of the function. Vercel finds the app in `app/main.py` by 
 3. Redeploy. `GET /health` answers `{"status":"ok","store":"redis"}` once Redis is in use.
 
 `maxDuration` is 300 seconds because that is the most the Hobby plan allows. A normal 20-row batch
-takes about 23 seconds, so the rest is room for a sleeping upstream and for retries.
+takes about 22 seconds, so the rest is room for a sleeping upstream and for retries.
