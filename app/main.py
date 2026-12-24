@@ -73,7 +73,11 @@ async def health(settings: SettingsDep) -> dict[str, str]:
 @router.post(
     "/hospitals/bulk",
     response_model=BulkResponse,
-    responses={**CSV_ERRORS, 202: {"model": BatchStatusResponse, "description": "Accepted (background=true)"}},
+    responses={
+        **CSV_ERRORS,
+        202: {"model": BatchStatusResponse, "description": "Accepted (background=true)"},
+        400: {"description": "background=true on a deployment that cannot run background work"},
+    },
 )
 async def bulk_create(
     file: CsvUpload,
@@ -82,10 +86,19 @@ async def bulk_create(
     store: StoreDep,
     processor: ProcessorDep,
     background: Annotated[
-        bool, Query(description="Return 202 with the batch_id right away and poll the status endpoint")
+        bool,
+        Query(
+            description="Return 202 with the batch_id right away and poll the status endpoint. "
+            "Not available on serverless deployments, which answer 400."
+        ),
     ] = False,
 ) -> BulkResponse | JSONResponse:
     """Validate the CSV, create every hospital upstream, and activate the batch if all rows succeed."""
+    if background and not settings.background_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="background mode is not available on this deployment; send the request without background=true",
+        )
     rows = await read_rows(file, settings)
     batch_id = uuid4()
     pending = await store.add(batch_id, rows)

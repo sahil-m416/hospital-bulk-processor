@@ -1,5 +1,6 @@
 """End-to-end tests through the HTTP API, with the upstream replaced by FakeUpstream."""
 
+import dataclasses
 import json
 import logging
 from uuid import uuid4
@@ -429,6 +430,17 @@ async def test_other_instances_serve_status_resume_and_rollback_when_state_is_in
         assert (await third.delete(batch)).status_code == 200
         assert (await third.get(f"{batch}/status")).status_code == 404
     assert (redis.hashes, redis.strings) == ({}, {})
+
+
+async def test_background_mode_is_refused_where_it_cannot_run(settings: Settings, upstream: FakeUpstream) -> None:
+    async with running(dataclasses.replace(settings, background_enabled=False)) as api:
+        refused = await upload(api, make_csv(hospital_rows(3)), background="true")
+        normal = await upload(api, make_csv(hospital_rows(3)))
+
+    assert refused.status_code == 400
+    assert "background mode is not available" in refused.json()["detail"]
+    assert normal.status_code == 200
+    assert upstream.create.call_count == 3  # only the normal call reached the upstream
 
 
 async def test_store_outage_is_a_503_and_nothing_is_sent_upstream(
