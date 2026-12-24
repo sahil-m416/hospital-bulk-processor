@@ -1,4 +1,4 @@
-"""Shared fixtures. `FakeUpstream` is a small in-memory stand-in for the Hospital Directory API."""
+"""Shared fixtures. `FakeUpstream` stands in for the Hospital Directory API and `FakeRedis` for Redis."""
 
 import asyncio
 import json
@@ -13,9 +13,12 @@ from fastapi import FastAPI
 
 from app.config import Settings
 from app.main import create_app
+from app.redis_store import RedisBatchStore
 from app.store import BatchStore, InMemoryBatchStore
 
 UPSTREAM = "https://upstream.test"
+REDIS = "https://redis.test"
+REDIS_TOKEN = "test-token"
 _BATCH = rf"^{re.escape(UPSTREAM)}/hospitals/batch/[0-9a-f-]{{36}}"
 
 
@@ -109,6 +112,69 @@ class FakeUpstream:
         return httpx.Response(200, json={"deleted_count": len(found)})
 
 
+class FakeRedis:
+    """A dict that understands the few Redis commands the store sends.
+
+    Used directly as the store's Redis, or served over HTTP the way Upstash does
+    (`serve`) so the real REST client is exercised too.
+    """
+
+    def __init__(self) -> None:
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.strings: dict[str, str] = {}
+        self.expiry: dict[str, int] = {}  # key -> the TTL it was given, in seconds
+        self.fail_with: int | None = None  # over HTTP: answer every request with this status
+
+    async def execute(self, *command: str | int) -> Any:
+        await asyncio.sleep(0)  # yield like a network call does, so concurrent callers really interleave
+        name, *args = command
+        return getattr(self, f"_{str(name).lower()}")(*args)
+
+    def serve(self, router: respx.MockRouter) -> None:
+        router.post(f"{REDIS}/").mock(side_effect=self._handle)
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
+        if self.fail_with is not None:
+            return httpx.Response(self.fail_with, json={"error": "scripted failure"})
+        if request.headers.get("Authorization") != f"Bearer {REDIS_TOKEN}":
+            return httpx.Response(401, json={"error": "Unauthorized"})
+        return httpx.Response(200, json={"result": await self.execute(*json.loads(request.content))})
+
+    def _hset(self, key: str, *pairs: str) -> int:
+        target = self.hashes.setdefault(key, {})
+        added = 0
+        for field, value in zip(pairs[::2], pairs[1::2], strict=True):
+            added += field not in target
+            target[field] = value
+        return added
+
+    def _hgetall(self, key: str) -> list[str]:
+        return [item for pair in self.hashes.get(key, {}).items() for item in pair]
+
+    def _hdel(self, key: str, *fields: str) -> int:
+        target = self.hashes.get(key, {})
+        return sum(1 for field in fields if target.pop(field, None) is not None)
+
+    def _set(self, key: str, value: str, *options: str | int) -> str | None:
+        if "NX" in options and key in self.strings:
+            return None
+        self.strings[key] = value
+        if "EX" in options:
+            self.expiry[key] = int(options[options.index("EX") + 1])
+        return "OK"
+
+    def _del(self, *keys: str) -> int:
+        return sum(
+            1 for key in keys if (self.hashes.pop(key, None) is not None) | (self.strings.pop(key, None) is not None)
+        )
+
+    def _expire(self, key: str, seconds: int) -> int:
+        if key not in self.hashes and key not in self.strings:
+            return 0
+        self.expiry[key] = int(seconds)
+        return 1
+
+
 @pytest.fixture
 def settings() -> Settings:
     # Zero backoff keeps retry tests instant.
@@ -116,14 +182,22 @@ def settings() -> Settings:
 
 
 @pytest.fixture
-def store() -> BatchStore:
-    return InMemoryBatchStore()
+def router() -> Iterator[respx.MockRouter]:
+    with respx.mock(assert_all_called=False) as mock_router:
+        yield mock_router
 
 
 @pytest.fixture
-def upstream() -> Iterator[FakeUpstream]:
-    with respx.mock(assert_all_called=False) as router:
-        yield FakeUpstream(router)
+def upstream(router: respx.MockRouter) -> FakeUpstream:
+    return FakeUpstream(router)
+
+
+@pytest.fixture(params=["memory", "redis"])
+def store(request: pytest.FixtureRequest) -> BatchStore:
+    """Both stores, so every test that takes this fixture checks the same behaviour on each."""
+    if request.param == "memory":
+        return InMemoryBatchStore()
+    return RedisBatchStore(FakeRedis(), ttl_seconds=3600)
 
 
 @pytest.fixture

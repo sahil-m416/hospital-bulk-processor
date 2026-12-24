@@ -1,4 +1,4 @@
-"""Store behaviour, through the store interface."""
+"""Store behaviour. Tests that take `store` run twice: on the in-memory store and on the Redis store."""
 
 import asyncio
 from uuid import uuid4
