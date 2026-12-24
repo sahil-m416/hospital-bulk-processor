@@ -13,9 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 class BulkProcessor:
-    def __init__(self, client: UpstreamClient, store: BatchStore) -> None:
+    def __init__(self, client: UpstreamClient, store: BatchStore, *, deadline_seconds: float | None = None) -> None:
         self._client = client
         self._store = store
+        self._deadline_seconds = deadline_seconds  # None means a run may take as long as it needs
 
     async def run(self, batch_id: UUID, *, resume: bool = False) -> Batch | None:
         """Process a batch and return its final state.
@@ -32,10 +33,14 @@ class BulkProcessor:
         started = time.perf_counter()
         activated = False
         try:
-            if rows:
-                await self._create_rows(batch_id, rows, check_first=resume)
-            if await self._store.all_created(batch_id):
-                activated = await self._activate(batch_id)
+            async with asyncio.timeout(self._deadline_seconds):
+                if rows:
+                    await self._create_rows(batch_id, rows, check_first=resume)
+                if await self._store.all_created(batch_id):
+                    activated = await self._activate(batch_id)
+        except TimeoutError:
+            # Out of time: unfinished rows are settled as failed below, and a resume picks them up.
+            logger.error("run deadline reached", extra={**log, "deadline_seconds": self._deadline_seconds})
         finally:
             # Always settle the batch, even if the run is cancelled, so it never stays "processing".
             elapsed = time.perf_counter() - started

@@ -68,6 +68,27 @@ async def test_cancelled_run_is_settled_and_can_be_resumed(
     assert len(upstream.hospitals) == 3
 
 
+async def test_run_stops_at_its_deadline_and_a_resume_finishes_the_batch(
+    http: httpx.AsyncClient, settings: Settings, upstream: FakeUpstream, store: BatchStore
+) -> None:
+    batch_id = uuid4()
+    await store.add(batch_id, ROWS)
+    upstream.create_delay = 0.5  # far slower than the deadline
+
+    batch = await BulkProcessor(UpstreamClient(http, settings), store, deadline_seconds=0.02).run(batch_id)
+
+    # The caller still gets an answer, with the batch_id, well before the slow creates would have finished.
+    assert batch.state is BatchState.PARTIALLY_FAILED
+    assert [r.error for r in batch.rows] == ["not processed: the run was interrupted"] * 3
+    assert batch.processing_seconds < 0.3
+    assert (await store.get(batch_id)).state is BatchState.PARTIALLY_FAILED
+
+    upstream.create_delay = 0.0
+    resumed = await BulkProcessor(UpstreamClient(http, settings), store).run(batch_id, resume=True)
+    assert resumed.state is BatchState.ACTIVATED
+    assert len(upstream.hospitals) == 3
+
+
 async def test_unexpected_error_on_one_row_does_not_sink_the_others(
     http: httpx.AsyncClient,
     settings: Settings,

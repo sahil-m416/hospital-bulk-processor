@@ -204,7 +204,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 store = InMemoryBatchStore(max_batches=settings.max_stored_batches)
             app.state.settings = settings
             app.state.store = store
-            app.state.processor = BulkProcessor(UpstreamClient(http, settings), store)
+            app.state.processor = BulkProcessor(
+                UpstreamClient(http, settings), store, deadline_seconds=settings.run_deadline_seconds
+            )
             yield
 
     app = FastAPI(
