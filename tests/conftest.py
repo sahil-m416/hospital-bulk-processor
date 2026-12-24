@@ -1,9 +1,11 @@
 """Shared fixtures. `FakeUpstream` stands in for the Hospital Directory API and `FakeRedis` for Redis."""
 
 import asyncio
+import dataclasses
 import json
 import re
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -182,6 +184,11 @@ def settings() -> Settings:
 
 
 @pytest.fixture
+def redis_settings(settings: Settings) -> Settings:
+    return dataclasses.replace(settings, redis_rest_url=REDIS, redis_rest_token=REDIS_TOKEN)
+
+
+@pytest.fixture
 def router() -> Iterator[respx.MockRouter]:
     with respx.mock(assert_all_called=False) as mock_router:
         yield mock_router
@@ -192,12 +199,31 @@ def upstream(router: respx.MockRouter) -> FakeUpstream:
     return FakeUpstream(router)
 
 
+@pytest.fixture
+def redis(router: respx.MockRouter) -> FakeRedis:
+    """A fake Redis reachable over HTTP at REDIS, like an Upstash database."""
+    fake = FakeRedis()
+    fake.serve(router)
+    return fake
+
+
 @pytest.fixture(params=["memory", "redis"])
 def store(request: pytest.FixtureRequest) -> BatchStore:
     """Both stores, so every test that takes this fixture checks the same behaviour on each."""
     if request.param == "memory":
         return InMemoryBatchStore()
     return RedisBatchStore(FakeRedis(), ttl_seconds=3600)
+
+
+@asynccontextmanager
+async def running(settings: Settings) -> AsyncIterator[httpx.AsyncClient]:
+    """A fresh app instance with its lifespan running, and an HTTP client wired straight to it."""
+    application = create_app(settings)
+    async with (
+        application.router.lifespan_context(application),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://api.test") as client,
+    ):
+        yield client
 
 
 @pytest.fixture

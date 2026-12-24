@@ -1,7 +1,8 @@
 """FastAPI app: routes and wiring. The logic lives in csv_parser, processor, client and store."""
 
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -24,8 +25,10 @@ from app.models import (
     ValidationErrorResponse,
 )
 from app.processor import BulkProcessor, to_bulk_response, to_status_response
-from app.store import BatchStore, InMemoryBatchStore
+from app.redis_store import RedisBatchStore, UpstashRedis
+from app.store import BatchStore, InMemoryBatchStore, StoreError
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -62,9 +65,9 @@ async def read_rows(file: UploadFile, settings: Settings) -> list[HospitalRow]:
 
 
 @router.get("/health")
-async def health() -> dict[str, str]:
-    """Liveness only. It does not call the upstream, so a sleeping upstream cannot fail our health check."""
-    return {"status": "ok"}
+async def health(settings: SettingsDep) -> dict[str, str]:
+    """Liveness only. It calls neither the upstream nor Redis, so neither can fail our health check."""
+    return {"status": "ok", "store": "redis" if settings.uses_redis else "memory"}
 
 
 @router.post(
@@ -118,7 +121,7 @@ async def resume_batch(batch_id: UUID, store: StoreDep, processor: ProcessorDep)
     """Retry only the failed rows, then activate if every row is now created."""
     batch = await store.get(batch_id)
     if batch is None:
-        raise HTTPException(status_code=404, detail="batch not found (batch state is in memory and is lost on restart)")
+        raise HTTPException(status_code=404, detail="batch not found (it may have expired or been rolled back)")
     if batch.state is BatchState.ACTIVATED:
         return to_bulk_response(batch)  # nothing left to do; resume is safe to call again
     resumed = await processor.run(batch_id, resume=True)
@@ -157,16 +160,35 @@ async def request_error_handler(request: Request, exc: RequestValidationError) -
     return JSONResponse(status_code=422, content=body.model_dump(mode="json"))
 
 
+async def store_error_handler(request: Request, exc: StoreError) -> JSONResponse:
+    logger.error("batch store failed", extra={"reason": str(exc)})
+    return JSONResponse(status_code=503, content={"detail": "batch store is unavailable, try again shortly"})
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # One pooled HTTP client for the life of the process; read timeout is also the default for write/pool.
-        timeout = httpx.Timeout(settings.read_timeout_seconds, connect=settings.connect_timeout_seconds)
-        async with httpx.AsyncClient(base_url=settings.upstream_base_url, timeout=timeout) as http:
-            store = InMemoryBatchStore(max_batches=settings.max_stored_batches)
+        async with AsyncExitStack() as stack:
+            # One pooled HTTP client for the life of the process; read timeout is also the default for write/pool.
+            timeout = httpx.Timeout(settings.read_timeout_seconds, connect=settings.connect_timeout_seconds)
+            http = await stack.enter_async_context(
+                httpx.AsyncClient(base_url=settings.upstream_base_url, timeout=timeout)
+            )
+            store: BatchStore
+            if settings.redis_rest_url and settings.redis_rest_token:
+                redis_http = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        base_url=settings.redis_rest_url,
+                        headers={"Authorization": f"Bearer {settings.redis_rest_token}"},
+                        timeout=5.0,
+                    )
+                )
+                store = RedisBatchStore(UpstashRedis(redis_http), ttl_seconds=settings.batch_ttl_seconds)
+            else:
+                store = InMemoryBatchStore(max_batches=settings.max_stored_batches)
             app.state.settings = settings
             app.state.store = store
             app.state.processor = BulkProcessor(UpstreamClient(http, settings), store)
@@ -181,6 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.exception_handler(CsvValidationError)(csv_error_handler)
     app.exception_handler(RequestValidationError)(request_error_handler)
+    app.exception_handler(StoreError)(store_error_handler)
     return app
 
 

@@ -8,9 +8,9 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.config import JsonFormatter
+from app.config import JsonFormatter, Settings
 from app.models import HospitalRow
-from tests.conftest import FakeUpstream, hospital_rows, make_csv, upload
+from tests.conftest import FakeRedis, FakeUpstream, hospital_rows, make_csv, running, upload
 
 
 def statuses(body: dict) -> list[str]:
@@ -399,8 +399,48 @@ async def test_health(api: httpx.AsyncClient, upstream: FakeUpstream) -> None:
     response = await api.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "store": "memory"}
     assert upstream.health.call_count == 0  # liveness does not depend on the upstream
+
+
+# --- Serverless deployment: state in Redis, no background work ------------------------
+
+
+async def test_other_instances_serve_status_resume_and_rollback_when_state_is_in_redis(
+    redis_settings: Settings, upstream: FakeUpstream, redis: FakeRedis
+) -> None:
+    upstream.script = {"Hospital 2": [400]}
+    async with running(redis_settings) as first:
+        created = (await upload(first, make_csv(hospital_rows(3)))).json()
+    assert (created["processed_hospitals"], created["failed_hospitals"]) == (2, 1)
+    batch = f"/hospitals/bulk/{created['batch_id']}"
+
+    # A second instance shares no memory with the first one; the batch has to come from Redis.
+    async with running(redis_settings) as second:
+        assert (await second.get("/health")).json() == {"status": "ok", "store": "redis"}
+        assert (await second.get(f"{batch}/status")).json()["state"] == "partially_failed"
+        resumed = (await second.post(f"{batch}/resume")).json()
+    assert resumed["batch_activated"] is True
+    assert statuses(resumed) == ["created_and_activated"] * 3
+    assert upstream.posts_for("Hospital 1") == 1  # the resume did not create the good rows again
+
+    async with running(redis_settings) as third:
+        assert (await third.get(f"{batch}/status")).json()["state"] == "activated"
+        assert (await third.delete(batch)).status_code == 200
+        assert (await third.get(f"{batch}/status")).status_code == 404
+    assert (redis.hashes, redis.strings) == ({}, {})
+
+
+async def test_store_outage_is_a_503_and_nothing_is_sent_upstream(
+    redis_settings: Settings, upstream: FakeUpstream, redis: FakeRedis
+) -> None:
+    redis.fail_with = 500
+    async with running(redis_settings) as api:
+        response = await upload(api, make_csv(hospital_rows(3)))
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "batch store is unavailable, try again shortly"}
+    assert (upstream.health.call_count, upstream.create.call_count) == (0, 0)
 
 
 async def test_logs_are_json_lines_carrying_the_batch_id(
